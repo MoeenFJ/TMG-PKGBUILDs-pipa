@@ -1,0 +1,25 @@
+post_install() {
+    echo "=========================================================================="
+    echo " Steam ARM64 (aarch64) preview client has been installed!"
+    echo "=========================================================================="
+    echo ""
+    echo " Quick Start:"
+    echo "   * Launch 'steam' from your application menu or terminal."
+    echo "   * On first launch, the ARM64 client environment and required"
+    echo "     symlinks will be automatically configured."
+    echo ""
+    echo " Running Windows Games via Proton:"
+    echo "   * Valve provides ARM64 Proton builds via GE-Proton."
+    echo "   * You can install GE-Proton-aarch64 using:"
+    echo "       steam --install-proton"
+    echo "     or install 'proton-ge-custom-bin' from AUR."
+    echo ""
+    echo " Page Size & Emulation:"
+    echo "   * On 4K page kernels (e.g. Snapdragon, Rockchip, Pi): Steam runs natively."
+    echo "   * On 16K page kernels (e.g. Apple Silicon Asahi): install 'muvm' from AUR."
+    echo "=========================================================================="
+}
+
+post_upgrade() {
+    post_install
+}

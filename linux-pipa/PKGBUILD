@@ -1,39 +1,43 @@
 buildarch=8
 
 pkgbase=linux-pipa
-_branch="pipa/6.15.11"
-_srcname="linux-pipa-6.15.11"
+_branch="pipa/7.1"
+_srcname="linux-pipa-7.1"
 _kernelname=${pkgbase#linux}
-_desc="Kernel for Xiaomi Pad 6 (pipa)"
-pkgver=6.15.11
-pkgrel=5
+_desc="Kernel for Xiaomi Pad 6 (pipa) from PipaDB 7.1"
+pkgver=7.1.0
+pkgrel=2
 arch=('aarch64')
-url="https://github.com/pipa-mainline/linux"
+url="https://github.com/PipaDB/linux"
 license=('GPL2')
 makedepends=('xmlto' 'docbook-xsl' 'kmod' 'inetutils' 'bc' 'git' 'uboot-tools' 'dtc')
 options=('!strip')
-_config="config-qcom-sm8250-pipa.aarch64"
-source=("$url/archive/refs/heads/$_branch.tar.gz"
-        'config-qcom-sm8250-pipa.aarch64'
+source=("$pkgbase-$pkgver.tar.gz::$url/archive/refs/heads/$_branch.tar.gz"
         'linux-pipa.preset'
         'cmdline.txt')
 sha512sums=('SKIP'
-         '3f5d056767ae9f62fac7f622c507094f7d4d2afffc58b42735fad8f3e98864a6dee513aaacfe8b22792f8102fccf09c353dc65e02db3ea540068eac66a87616a'
          '78e5f43b582438e1e1c30948a099f751f91c756d0b35414f734587680e09f7c1b6ff5c137b2027526818f6a26278981d77d2ed45f9a4f198a14d5e68f6beab2d'
          'ce27b573ede22f7a5a4b974f038e16f7fcc171e6dc801ac22aabb55d0e4ba736de0e8f7496fbde66276d1f5711f1dd70e114e47fb15536aa0ad3f5067c9cb73d')
 
 prepare() {
-  cd $_srcname
+  cd "$_srcname"
 
   echo "Setting version..."
   echo "-$pkgrel" > localversion.10-pkgrel
   echo "${pkgbase#linux}" > localversion.20-pkgname
 
-  cat "${srcdir}/$_config" > ./.config
+  echo "Configuring kernel with defconfig + sm8250.config..."
+  make defconfig sm8250.config
+  ./scripts/config --set-str CONFIG_LOCALVERSION "-alarm"
+  ./scripts/config --enable CONFIG_BT_HCIUART_QCA
+  ./scripts/config --enable CONFIG_CHARGER_QCOM_SMB5
+  ./scripts/config --enable CONFIG_CHARGER_BQ25970
+  ./scripts/config --enable CONFIG_FUDA_1665
+  ./scripts/config --enable CONFIG_BATTERY_QCOM_BATTMGR
 }
 
 build() {
-  cd ${_srcname}
+  cd "$_srcname"
 
   # get kernel version
   make prepare
@@ -49,7 +53,7 @@ build() {
 _package() {
   pkgdesc="The Linux Kernel and modules - ${_desc}"
   depends=(    
-  	'linux-firmware-pipa-adreno'
+    'linux-firmware-pipa-adreno'
     'linux-firmware-pipa-adsp'
     'linux-firmware-pipa-cdsp'
     'linux-firmware-pipa-awinic'
@@ -68,7 +72,7 @@ _package() {
   backup=("boot/cmdline.txt")
   conflicts=('linux')
 
-  cd $_srcname
+  cd "$_srcname"
   local kernver="$(<version)"
   local modulesdir="$pkgdir/usr/lib/modules/$kernver"
 
@@ -106,7 +110,7 @@ _package-headers() {
   provides=("linux-headers=${pkgver}")
   conflicts=('linux-headers')
 
-  cd $_srcname
+  cd "$_srcname"
   local builddir="$pkgdir/usr/lib/modules/$(<version)/build"
 
   echo "Installing build files..."
@@ -126,19 +130,25 @@ _package-headers() {
   mkdir -p "$builddir/arch/arm"
   cp -t "$builddir/arch/arm" -a arch/arm/include
 
-  install -Dt "$builddir/drivers/md" -m644 drivers/md/*.h
-  install -Dt "$builddir/net/mac80211" -m644 net/mac80211/*.h
+  mkdir -p "$builddir/drivers/md"
+  cp -t "$builddir/drivers/md" -a drivers/md/*.h 2>/dev/null || true
+  mkdir -p "$builddir/net/mac80211"
+  cp -t "$builddir/net/mac80211" -a net/mac80211/*.h 2>/dev/null || true
 
   # https://bugs.archlinux.org/task/13146
-  install -Dt "$builddir/drivers/media/i2c" -m644 drivers/media/i2c/msp3400-driver.h
+  [[ -f drivers/media/i2c/msp3400-driver.h ]] && install -Dt "$builddir/drivers/media/i2c" -m644 drivers/media/i2c/msp3400-driver.h
 
   # https://bugs.archlinux.org/task/20402
-  install -Dt "$builddir/drivers/media/usb/dvb-usb" -m644 drivers/media/usb/dvb-usb/*.h
-  install -Dt "$builddir/drivers/media/dvb-frontends" -m644 drivers/media/dvb-frontends/*.h
-  install -Dt "$builddir/drivers/media/tuners" -m644 drivers/media/tuners/*.h
+  mkdir -p "$builddir/drivers/media/usb/dvb-usb"
+  cp -t "$builddir/drivers/media/usb/dvb-usb" -a drivers/media/usb/dvb-usb/*.h 2>/dev/null || true
+  mkdir -p "$builddir/drivers/media/dvb-frontends"
+  cp -t "$builddir/drivers/media/dvb-frontends" -a drivers/media/dvb-frontends/*.h 2>/dev/null || true
+  mkdir -p "$builddir/drivers/media/tuners"
+  cp -t "$builddir/drivers/media/tuners" -a drivers/media/tuners/*.h 2>/dev/null || true
 
   # https://bugs.archlinux.org/task/71392
-  install -Dt "$builddir/drivers/iio/common/hid-sensors" -m644 drivers/iio/common/hid-sensors/*.h
+  mkdir -p "$builddir/drivers/iio/common/hid-sensors"
+  cp -t "$builddir/drivers/iio/common/hid-sensors" -a drivers/iio/common/hid-sensors/*.h 2>/dev/null || true
 
   echo "Installing KConfig files..."
   find . -name 'Kconfig*' -exec install -Dm644 {} "$builddir/{}" \;

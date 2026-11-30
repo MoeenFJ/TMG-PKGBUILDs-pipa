@@ -1,0 +1,124 @@
+# Maintainer: Moeen <moeen>
+# Contributor: Andreas Schröder <andreas@kernelpanik.net>
+# Contributor: VennStone <interfacinglinux.com>
+
+pkgname=steam-arm64
+# Version matches the latest Steam ARM64 public beta client manifest timestamp
+# Query: curl -s https://client-update.steamstatic.com/steam_client_publicbeta_linuxarm64 | grep -E '"file"\s+"bins_linuxarm64_linuxarm64.zip'
+pkgver=1793740892
+pkgrel=1
+_bin_hash="31f9392f66ce63e6b291b34e445e9fe0ec37ef31"
+_bin_sha256="142c5ef19e5779c242844c352b4cc39bc9668ae6a91a3c8f5453543e177c2477"
+pkgdesc="Valve's digital software delivery system (Native ARM64 / aarch64 client)"
+arch=('aarch64')
+url="https://steampowered.com/"
+license=('LicenseRef-steam-subscriber-agreement')
+provides=('steam')
+conflicts=('steam')
+depends=(
+  'bash'
+  'curl'
+  'dbus'
+  'desktop-file-utils'
+  'freetype2'
+  'gdk-pixbuf2'
+  'glibc'
+  'hicolor-icon-theme'
+  'libvpx'
+  'libxcrypt'
+  'libxcrypt-compat'
+  'libxkbcommon-x11'
+  'lsb-release'
+  'lsof'
+  'nss'
+  'python'
+  'ttf-font'
+  'udev'
+  'usbutils'
+  'vulkan-driver'
+  'vulkan-icd-loader'
+  'xdg-user-dirs'
+  'xorg-xrandr'
+  'xz'
+  'zenity'
+)
+makedepends=(
+  'imagemagick'
+  'unzip'
+)
+optdepends=(
+  'muvm: Run Steam inside microVM on kernels with 16k page sizes (e.g., Apple Silicon)'
+  'proton-ge-custom-bin: GE-Proton with ARM64 Proton + FEX-emu for running Windows games'
+  'fex-emu: Fast x86/x86_64 emulator for ARM64'
+  'box64: Linux x86_64 userspace emulator for ARM64'
+  'gamescope: SteamOS session compositing window manager'
+  'libvpx1.10: Legacy VP8/VP9 library (provides libvpx.so.6)'
+)
+options=(!strip)
+install="${pkgname}.install"
+noextract=("bins_linuxarm64_linuxarm64-${pkgver}.zip")
+source=(
+  "bins_linuxarm64_linuxarm64-${pkgver}.zip::https://client-update.steamstatic.com/bins_linuxarm64_linuxarm64.zip.${_bin_hash}"
+  "steam.svg"
+  "60-steam-input.rules"
+  "steam-arm64.sh"
+  "steam.desktop"
+  "steam-arm64.install"
+)
+sha256sums=(
+  "${_bin_sha256}"
+  'f9dfd02f603715cb12a8b0530e0c4dec21ecf4104c053bf62dd8139f19ea47af'
+  '284930f83cf8fde8a247057d46f48083d5e4aefc23a54310db02cfc2dbe42e50'
+  'e7ce139e11894c94021e6e2efc5fdf17f6e2ea93394dc8e2ef1b3d6bca120d76'
+  '3a0fd46884202a0443c91e51f7de584feecb7160bc28a06a55fcc89b4ba994e1'
+  'ebdd4fba3664be6a6efa5071c06ca4940418862c42f32fd18b80ea63a123497b'
+)
+
+prepare() {
+  mkdir -p "${srcdir}/steamrtarm64"
+  unzip -q -o "${srcdir}/bins_linuxarm64_linuxarm64-${pkgver}.zip" -d "${srcdir}"
+}
+
+build() {
+  # Generate multi-resolution icons from SVG
+  for size in 16 24 32 48 64 96 128 256 512; do
+    magick -background none "${srcdir}/steam.svg" -resize ${size}x${size} "${srcdir}/steam_${size}.png"
+  done
+}
+
+package() {
+  # 1. Install base steam runtime binaries to /usr/lib/steam-arm64
+  install -dm755 "${pkgdir}/usr/lib/steam-arm64"
+  cp -a "${srcdir}/steamrtarm64" "${pkgdir}/usr/lib/steam-arm64/"
+
+  # Pre-create publicbeta config in bootstrap
+  install -dm755 "${pkgdir}/usr/lib/steam-arm64/steamrtarm64/package"
+  echo "publicbeta" > "${pkgdir}/usr/lib/steam-arm64/steamrtarm64/package/beta"
+
+  # Ensure execute permissions on runtime executables
+  for bin in steam steamwebhelper steamwebhelper.sh gldriverquery vulkandriverquery steamsysinfo reaper fossilize_replay; do
+    if [ -f "${pkgdir}/usr/lib/steam-arm64/steamrtarm64/${bin}" ]; then
+      chmod 755 "${pkgdir}/usr/lib/steam-arm64/steamrtarm64/${bin}"
+    fi
+  done
+
+  # 2. Install launcher script
+  install -Dm755 "${srcdir}/steam-arm64.sh" "${pkgdir}/usr/bin/steam"
+  ln -sf steam "${pkgdir}/usr/bin/steam-arm64"
+
+  # 3. Install desktop entry
+  install -Dm644 "${srcdir}/steam.desktop" "${pkgdir}/usr/share/applications/steam.desktop"
+
+  # 4. Install icons
+  install -Dm644 "${srcdir}/steam.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/steam.svg"
+  install -Dm644 "${srcdir}/steam_48.png" "${pkgdir}/usr/share/pixmaps/steam.png"
+  for size in 16 24 32 48 64 96 128 256 512; do
+    install -Dm644 "${srcdir}/steam_${size}.png" "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/steam.png"
+  done
+
+  # 5. Install udev controller rules
+  install -Dm644 "${srcdir}/60-steam-input.rules" "${pkgdir}/usr/lib/udev/rules.d/60-steam-input.rules"
+
+  # 6. Blank steamdeps helper (mimics official steam package for apt compatibility)
+  ln -sf /bin/true "${pkgdir}/usr/bin/steamdeps"
+}
