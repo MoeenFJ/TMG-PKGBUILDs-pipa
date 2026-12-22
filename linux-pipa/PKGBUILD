@@ -1,26 +1,51 @@
 buildarch=8
 
 pkgbase=linux-pipa
-_branch="pipa/7.1"
-_srcname="linux-pipa-7.1"
+_branch="pipa/7.4-rc3"
+_srcname="linux-pipa-7.4-rc3"
 _kernelname=${pkgbase#linux}
-_desc="Kernel for Xiaomi Pad 6 (pipa) from PipaDB 7.1"
-pkgver=7.1.0
-pkgrel=2
+_desc="Kernel for Xiaomi Pad 6 (pipa) from rmuxnet 7.4-rc3"
+pkgver=7.4rc3
+pkgrel=5
 arch=('aarch64')
-url="https://github.com/PipaDB/linux"
+url="https://gitlab.com/rmuxnet/linux"
 license=('GPL2')
 makedepends=('xmlto' 'docbook-xsl' 'kmod' 'inetutils' 'bc' 'git' 'uboot-tools' 'dtc')
 options=('!strip')
-source=("$pkgbase-$pkgver.tar.gz::$url/archive/refs/heads/$_branch.tar.gz"
+source=("$pkgbase-$pkgver.tar.gz::$url/-/archive/$_branch/linux-pipa-7.4-rc3.tar.gz"
         'linux-pipa.preset'
-        'cmdline.txt')
+        'cmdline.txt'
+        'pen-fix.patch'
+        'pipa-aosp-stability.patch'
+        'pipa-typec-vbus-supply.patch'
+        'pipa-camera-vcm-dw9714.patch'
+        'pipa-camera-gdsc-rotation.patch')
 sha512sums=('SKIP'
          '78e5f43b582438e1e1c30948a099f751f91c756d0b35414f734587680e09f7c1b6ff5c137b2027526818f6a26278981d77d2ed45f9a4f198a14d5e68f6beab2d'
-         'ce27b573ede22f7a5a4b974f038e16f7fcc171e6dc801ac22aabb55d0e4ba736de0e8f7496fbde66276d1f5711f1dd70e114e47fb15536aa0ad3f5067c9cb73d')
+         'ce27b573ede22f7a5a4b974f038e16f7fcc171e6dc801ac22aabb55d0e4ba736de0e8f7496fbde66276d1f5711f1dd70e114e47fb15536aa0ad3f5067c9cb73d'
+         'f9740d6f6c723b10d0866d6595aa605d491c592ae586e41361ee8835fd0a09c27995655c9a5daf113ddef1df1d5a76b847b6442f4615cc0225a2e7767dec2586'
+         'b0128704709132968b2bd420ede3274082f81f59dc2262ac4606acfc09d21db7f0d1555459065d896e2a6b1e09f772181a4d09cc09e594445b5d52e6f5d3deeb'
+         '77c588981c277c2f08e5190e7b1a4d33c027521fcebbd9ac9ef3c2c60632f975c80a876172eae683b7d18810f6f8852c9435eca51deefa5af73e07b7a30be918'
+         'f67a07de24c064e0293896146670d87b46852784a48bcc72876e3ba588b96c458d32d51a2d56c91119d35026d0961686a92bd86130feb564c1c756e14ce0df0d'
+         'deb132cadda2904cfc50b0edeaa8b3359f14c6887fba1e54fb9089d7f3d799113756a8e47360bccf42ecd679f47fdf3ccc92e1a1b26a074aeb7d5f319b35e719')
 
 prepare() {
   cd "$_srcname"
+
+  echo "Applying pipa-aosp-stability.patch..."
+  patch -Np1 -i "$srcdir/pipa-aosp-stability.patch"
+
+  echo "Applying pipa-typec-vbus-supply.patch..."
+  patch -Np1 -i "$srcdir/pipa-typec-vbus-supply.patch"
+
+  echo "Applying pen-fix.patch..."
+  patch -Np1 -i "$srcdir/pen-fix.patch"
+
+  echo "Applying pipa-camera-vcm-dw9714.patch..."
+  patch -Np1 -i "$srcdir/pipa-camera-vcm-dw9714.patch"
+
+  echo "Applying pipa-camera-gdsc-rotation.patch..."
+  patch -Np1 -i "$srcdir/pipa-camera-gdsc-rotation.patch"
 
   echo "Setting version..."
   echo "-$pkgrel" > localversion.10-pkgrel
@@ -34,6 +59,14 @@ prepare() {
   ./scripts/config --enable CONFIG_CHARGER_BQ25970
   ./scripts/config --enable CONFIG_FUDA_1665
   ./scripts/config --enable CONFIG_BATTERY_QCOM_BATTMGR
+  ./scripts/config --enable CONFIG_QRTR
+  ./scripts/config --enable CONFIG_QRTR_SMD
+  ./scripts/config --enable CONFIG_SECURITY_LANDLOCK
+  ./scripts/config --enable CONFIG_SOFTLOCKUP_DETECTOR
+  ./scripts/config --enable CONFIG_DETECT_HUNG_TASK
+  ./scripts/config --module CONFIG_VIDEO_DW9714
+  ./scripts/config --enable CONFIG_FRAMEBUFFER_CONSOLE_ROTATION
+  make olddefconfig
 }
 
 build() {

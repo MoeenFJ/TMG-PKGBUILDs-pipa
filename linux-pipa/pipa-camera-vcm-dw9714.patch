@@ -1,0 +1,25 @@
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-pipa.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-pipa.dts
+@@ -651,6 +651,8 @@
+ 		pinctrl-0 = <&mclk0_active>;
+ 		pinctrl-names = "default";
+ 
++		lens-focus = <&camera_wide_vcm>;
++
+ 		orientation = <1>; /* Rear facing */
+ 		rotation = <0>;
+ 
+@@ -663,6 +665,13 @@
+ 			};
+ 		};
+ 	};
++
++	camera_wide_vcm: camera-lens@c {
++		compatible = "dongwoon,dw9714";
++		reg = <0x0c>;
++
++		vcc-supply = <&vreg_l7c_2p85>;
++	};
+ };
+ 
+ &cci1_i2c1 {

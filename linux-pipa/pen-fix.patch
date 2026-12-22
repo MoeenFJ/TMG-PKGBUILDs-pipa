@@ -1,0 +1,7 @@
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -1441,1 +1441,3 @@
+-		ts->pen_input_dev->id.bustype = BUS_SPI;
++		ts->pen_input_dev->id.bustype = BUS_I2C;
++		ts->pen_input_dev->id.vendor = 0x0001;
++		ts->pen_input_dev->id.product = 0x0006;

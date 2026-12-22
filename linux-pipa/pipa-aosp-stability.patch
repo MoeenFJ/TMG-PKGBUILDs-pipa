@@ -1,0 +1,1689 @@
+From 9f335052b0b8fa2d1ffe5c7fce4f90312ed4fdd6 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Tue, 13 Oct 2026 17:50:53 +0200
+Subject: [PATCH] net: qrtr: Answer a HELLO that is not a reply to ours
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ net/qrtr/af_qrtr.c | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/net/qrtr/af_qrtr.c b/net/qrtr/af_qrtr.c
+index 45cb8e8c3..ed3530bab 100644
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -123,6 +123,8 @@ static DEFINE_XARRAY_ALLOC(qrtr_ports);
+  * @qrtr_tx_lock: lock for qrtr_tx_flow inserts
+  * @hello_sent: hello packet send successful
+  * @hello_rcvd: remote has sent a hello packet
++ * @hello_awaiting: a sent hello packet has not been answered yet
++ * @hello_reply: answer a hello from the remote that was not a reply to ours
+  * @rx_queue: receive queue
+  * @item: list item for broadcast list
+  * @say_hello: delayed work for sending hello packet
+@@ -138,6 +140,8 @@ struct qrtr_node {
+ 
+ 	bool hello_sent;
+ 	bool hello_rcvd;
++	bool hello_awaiting;
++	bool hello_reply;
+ 
+ 	struct sk_buff_head rx_queue;
+ 	struct list_head item;
+@@ -386,12 +390,16 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
+ 	if (!rc) {
+ 		mutex_lock(&node->ep_lock);
+ 		rc = -ENODEV;
++		if (type == QRTR_TYPE_HELLO)
++			WRITE_ONCE(node->hello_awaiting, true);
+ 		if (node->ep)
+ 			rc = node->ep->xmit(node->ep, skb);
+ 		else
+ 			kfree_skb(skb);
+ 		if (!rc && type == QRTR_TYPE_HELLO)
+ 			node->hello_sent = true;
++		if (rc && type == QRTR_TYPE_HELLO)
++			WRITE_ONCE(node->hello_awaiting, false);
+ 		mutex_unlock(&node->ep_lock);
+ 	}
+ 	/* Need to ensure that a subsequent message carries the otherwise lost
+@@ -546,6 +554,10 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
+ 	if (cb->type == QRTR_TYPE_HELLO) {
+ 		/* Pairs with smp_load_acquire() in qrtr_hello_work() */
+ 		smp_store_release(&node->hello_rcvd, true);
++		if (!xchg(&node->hello_awaiting, false)) {
++			WRITE_ONCE(node->hello_reply, true);
++			schedule_delayed_work(&node->say_hello, 0);
++		}
+ 	}
+ 
+ 	if (cb->type == QRTR_TYPE_RESUME_TX) {
+@@ -623,7 +635,7 @@ static void qrtr_hello_work(struct work_struct *work)
+ 	mutex_unlock(&node->ep_lock);
+ 
+ 	from.sq_node = qrtr_local_nid;
+-	if (!hello_sent) {
++	if (!hello_sent || xchg(&node->hello_reply, false)) {
+ 		skb = qrtr_alloc_ctrl_packet(&pkt, GFP_KERNEL);
+ 		if (!skb)
+ 			goto retry;
+@@ -699,6 +711,8 @@ int qrtr_endpoint_register(struct qrtr_endpoint *ep, unsigned int nid)
+ 	node->ep = ep;
+ 
+ 	node->hello_sent = false;
++	node->hello_awaiting = false;
++	node->hello_reply = false;
+ 	INIT_DELAYED_WORK(&node->say_hello, qrtr_hello_work);
+ 
+ 	xa_init(&node->qrtr_tx_flow);
+-- 
+2.56.1
+
+From 5ed7e5f9d2f798536d56cd2e4b71ae5e5cce2e89 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Mon, 23 Nov 2026 03:29:53 +0100
+Subject: [PATCH] net: qrtr: ns: Do not fail the announce before our HELLO is
+ sent
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ net/qrtr/ns.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/net/qrtr/ns.c b/net/qrtr/ns.c
+index bcb090ee7..4d4ea3d9c 100644
+--- a/net/qrtr/ns.c
++++ b/net/qrtr/ns.c
+@@ -231,6 +231,9 @@ static int announce_servers(struct sockaddr_qrtr *sq)
+ 			if (ret == -ENODEV)
+ 				continue;
+ 
++			if (ret == -EAGAIN)
++				return 0;
++
+ 			pr_err("failed to announce new service\n");
+ 			return ret;
+ 		}
+-- 
+2.56.1
+
+From 090f6d222f272ece17f64adaff2de107623d79e8 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Mon, 23 Nov 2026 23:46:48 +0100
+Subject: [PATCH] net: qrtr: ns: Ignore DEL_CLIENT for clients of other nodes
+ quietly
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ net/qrtr/ns.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/qrtr/ns.c b/net/qrtr/ns.c
+index 4d4ea3d9c..65f480a39 100644
+--- a/net/qrtr/ns.c
++++ b/net/qrtr/ns.c
+@@ -416,7 +416,7 @@ static int ctrl_cmd_del_client(struct sockaddr_qrtr *from,
+ 
+ 	/* Don't accept spoofed messages */
+ 	if (from->sq_node != node_id)
+-		return -EINVAL;
++		return 0;
+ 
+ 	/* Local DEL_CLIENT messages comes from the port being closed */
+ 	if (from->sq_node == qrtr_ns.local_node && from->sq_port != port)
+-- 
+2.56.1
+
+From cc84e24935cc1553a23e4fe043fe50e5c3d435d5 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Sun, 22 Nov 2026 19:01:46 +0100
+Subject: [PATCH] misc: fastrpc: Resume interrupted invocations instead of
+ sending them again
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/misc/fastrpc.c | 73 ++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 59 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index cdc2627bd..7d95955f1 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -340,6 +340,7 @@ struct fastrpc_user {
+ 	struct list_head user;
+ 	struct list_head maps;
+ 	struct list_head pending;
++	struct list_head interrupted;
+ 	struct list_head mmaps;
+ 
+ 	struct fastrpc_channel_ctx *cctx;
+@@ -641,6 +642,36 @@ static void fastrpc_context_put_wq(struct work_struct *work)
+ 	fastrpc_context_put(ctx);
+ }
+ 
++static void fastrpc_context_save_interrupted(struct fastrpc_invoke_ctx *ctx)
++{
++	spin_lock(&ctx->fl->lock);
++	list_del(&ctx->node);
++	list_add_tail(&ctx->node, &ctx->fl->interrupted);
++	spin_unlock(&ctx->fl->lock);
++}
++
++static struct fastrpc_invoke_ctx *fastrpc_context_restore_interrupted(
++			struct fastrpc_user *fl, u32 sc)
++{
++	struct fastrpc_invoke_ctx *ctx = NULL, *ictx, *n;
++
++	spin_lock(&fl->lock);
++	list_for_each_entry_safe(ictx, n, &fl->interrupted, node) {
++		if (ictx->pid != current->pid)
++			continue;
++		if (ictx->sc != sc || ictx->fl != fl) {
++			spin_unlock(&fl->lock);
++			return ERR_PTR(-EINVAL);
++		}
++		ctx = ictx;
++		list_del(&ctx->node);
++		list_add_tail(&ctx->node, &fl->pending);
++		break;
++	}
++	spin_unlock(&fl->lock);
++	return ctx;
++}
++
+ #define CMP(aa, bb) ((aa) == (bb) ? 0 : (aa) < (bb) ? -1 : 1)
+ static int olaps_cmp(const void *a, const void *b)
+ {
+@@ -1355,8 +1386,6 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 				   struct fastrpc_invoke_args *args)
+ {
+ 	struct fastrpc_invoke_ctx *ctx = NULL;
+-	struct fastrpc_buf *buf, *b;
+-
+ 	int err = 0;
+ 
+ 	if (!fl->sctx)
+@@ -1370,6 +1399,14 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 		return -EPERM;
+ 	}
+ 
++	if (!kernel) {
++		ctx = fastrpc_context_restore_interrupted(fl, sc);
++		if (IS_ERR(ctx))
++			return PTR_ERR(ctx);
++		if (ctx)
++			goto wait;
++	}
++
+ 	ctx = fastrpc_context_alloc(fl, kernel, sc, args);
+ 	if (IS_ERR(ctx))
+ 		return PTR_ERR(ctx);
+@@ -1392,6 +1429,7 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 	if (handle > FASTRPC_MAX_STATIC_HANDLE && fl->pd == USER_PD && fl->poll_mode)
+ 		ctx->is_polled = true;
+ 
++wait:
+ 	err = fastrpc_wait_for_completion(ctx, kernel);
+ 	if (err)
+ 		goto bail;
+@@ -1409,23 +1447,15 @@ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 		goto bail;
+ 
+ bail:
+-	if (err != -ERESTARTSYS && err != -ETIMEDOUT) {
+-		/* We are done with this compute context */
++	if (ctx && err == -ERESTARTSYS) {
++		fastrpc_context_save_interrupted(ctx);
++	} else if (ctx && err != -ETIMEDOUT) {
+ 		spin_lock(&fl->lock);
+-		list_del(&ctx->node);
++		list_del_init(&ctx->node);
+ 		spin_unlock(&fl->lock);
+ 		fastrpc_context_put(ctx);
+ 	}
+ 
+-	if (err == -ERESTARTSYS) {
+-		spin_lock(&fl->lock);
+-		list_for_each_entry_safe(buf, b, &fl->mmaps, node) {
+-			list_del(&buf->node);
+-			list_add_tail(&buf->node, &fl->cctx->invoke_interrupted_mmaps);
+-		}
+-		spin_unlock(&fl->lock);
+-	}
+-
+ 	if (err)
+ 		dev_dbg(fl->sctx->dev, "Error: Invoke Failed %d\n", err);
+ 
+@@ -1725,10 +1755,20 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
+ {
+ 	struct fastrpc_user *fl = (struct fastrpc_user *)file->private_data;
+ 	struct fastrpc_channel_ctx *cctx = fl->cctx;
++	struct fastrpc_invoke_ctx *ctx, *n;
+ 	unsigned long flags;
++	LIST_HEAD(interrupted);
+ 
+ 	fastrpc_release_current_dsp_process(fl);
+ 
++	spin_lock(&fl->lock);
++	list_splice_init(&fl->interrupted, &interrupted);
++	spin_unlock(&fl->lock);
++	list_for_each_entry_safe(ctx, n, &interrupted, node) {
++		list_del_init(&ctx->node);
++		fastrpc_context_put(ctx);
++	}
++
+ 	spin_lock_irqsave(&cctx->lock, flags);
+ 	list_del(&fl->user);
+ 	spin_unlock_irqrestore(&cctx->lock, flags);
+@@ -1762,6 +1802,7 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
+ 	spin_lock_init(&fl->lock);
+ 	mutex_init(&fl->mutex);
+ 	INIT_LIST_HEAD(&fl->pending);
++	INIT_LIST_HEAD(&fl->interrupted);
+ 	INIT_LIST_HEAD(&fl->maps);
+ 	INIT_LIST_HEAD(&fl->mmaps);
+ 	INIT_LIST_HEAD(&fl->user);
+@@ -2665,6 +2706,10 @@ static void fastrpc_notify_users(struct fastrpc_user *user)
+ 		ctx->retval = -EPIPE;
+ 		complete(&ctx->work);
+ 	}
++	list_for_each_entry(ctx, &user->interrupted, node) {
++		ctx->retval = -EPIPE;
++		complete(&ctx->work);
++	}
+ 	spin_unlock(&user->lock);
+ }
+ 
+-- 
+2.56.1
+
+From 2a6d0cad60f9267868527b5ea35c6042fbb1934f Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Mon, 23 Nov 2026 02:36:19 +0100
+Subject: [PATCH] arm64: dts: qcom: sm8250: Do not let Linux reuse the ADSP
+ remote heap
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ arch/arm64/boot/dts/qcom/sm8250.dtsi | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250.dtsi b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+index f52985ab7..69078d7d5 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+@@ -867,7 +867,7 @@
+ 		adsp_rpc_remote_heap_mem: adsp-rpc-remote-heap {
+ 			compatible = "shared-dma-pool";
+ 			alloc-ranges = <0x0 0x80000000 0x0 0x80000000>;
+-			reusable;
++			no-map;
+ 			alignment = <0x0 0x400000>;
+ 			size = <0x0 0x800000>;
+ 		};
+-- 
+2.56.1
+
+From a54320a297e24f0789d2fe6a4feb5894b0bfa23a Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Mon, 23 Nov 2026 08:44:16 +0100
+Subject: [PATCH] clk: Do not enable the parents when adopting orphan clocks
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/clk/clk.c | 23 ++++++++++++++---------
+ 1 file changed, 14 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/clk/clk.c b/drivers/clk/clk.c
+index 4d2cc86bf..55142279d 100644
+--- a/drivers/clk/clk.c
++++ b/drivers/clk/clk.c
+@@ -3950,16 +3950,21 @@ static void clk_core_reparent_orphans_nolock(void)
+ 	hlist_for_each_entry_safe(orphan, tmp2, &clk_orphan_list, child_node) {
+ 		struct clk_core *parent = __clk_init_parent(orphan);
+ 
+-		/*
+-		 * We need to use __clk_set_parent_before() and _after() to
+-		 * properly migrate any prepare/enable count of the orphan
+-		 * clock. This is important for CLK_IS_CRITICAL clocks, which
+-		 * are enabled during init but might not have a parent yet.
+-		 */
+ 		if (parent) {
+-			/* update the clk tree topology */
+-			__clk_set_parent_before(orphan, parent);
+-			__clk_set_parent_after(orphan, parent, NULL);
++			unsigned long flags;
++
++			if (orphan->prepare_count) {
++				clk_core_prepare_enable(parent);
++				clk_core_enable_lock(orphan);
++			}
++
++			flags = clk_enable_lock();
++			clk_reparent(orphan, parent);
++			clk_enable_unlock(flags);
++
++			if (orphan->prepare_count)
++				clk_core_disable_lock(orphan);
++
+ 			__clk_recalc_accuracies(orphan);
+ 			__clk_recalc_rates(orphan, true, 0);
+ 
+-- 
+2.56.1
+
+From cbdd9c1de74a6a8192616b7fbee400fd2e7f46ae Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Mon, 23 Nov 2026 08:44:17 +0100
+Subject: [PATCH] misc: fastrpc: Register the device nodes after the context
+ banks
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/misc/fastrpc.c | 43 ++++++++++++++++++++++--------------------
+ 1 file changed, 23 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 7d95955f1..512039206 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -2640,6 +2640,23 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	data->poll_mode_supported = soc_data->poll_mode_supported ||
+ 		of_machine_get_match(fastrpc_poll_supported_machines);
+ 
++	kref_init(&data->refcount);
++	atomic_set(&data->ctx_seq, 0);
++
++	rdev->dma_mask = &data->dma_mask;
++	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
++	INIT_LIST_HEAD(&data->users);
++	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
++	spin_lock_init(&data->lock);
++	idr_init(&data->ctx_idr);
++	data->domain_id = domain_id;
++	data->rpdev = rpdev;
++	dev_set_drvdata(&rpdev->dev, data);
++
++	err = of_platform_populate(rdev->of_node, NULL, NULL, rdev);
++	if (err)
++		goto err_free_data;
++
+ 	switch (domain_id) {
+ 	case ADSP_DOMAIN_ID:
+ 	case MDSP_DOMAIN_ID:
+@@ -2648,7 +2665,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 		data->unsigned_support = false;
+ 		err = fastrpc_device_register(rdev, data, secure_dsp, domain);
+ 		if (err)
+-			goto err_free_data;
++			goto err_depopulate;
+ 		break;
+ 	case CDSP_DOMAIN_ID:
+ 	case GDSP_DOMAIN_ID:
+@@ -2656,7 +2673,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 		/* Create both device nodes so that we can allow both Signed and Unsigned PD */
+ 		err = fastrpc_device_register(rdev, data, true, domain);
+ 		if (err)
+-			goto err_free_data;
++			goto err_depopulate;
+ 
+ 		err = fastrpc_device_register(rdev, data, false, domain);
+ 		if (err)
+@@ -2664,26 +2681,9 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 		break;
+ 	default:
+ 		err = -EINVAL;
+-		goto err_free_data;
++		goto err_depopulate;
+ 	}
+ 
+-	kref_init(&data->refcount);
+-	atomic_set(&data->ctx_seq, 0);
+-
+-	rdev->dma_mask = &data->dma_mask;
+-	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
+-	INIT_LIST_HEAD(&data->users);
+-	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
+-	spin_lock_init(&data->lock);
+-	idr_init(&data->ctx_idr);
+-	data->domain_id = domain_id;
+-	data->rpdev = rpdev;
+-	dev_set_drvdata(&rpdev->dev, data);
+-
+-	err = of_platform_populate(rdev->of_node, NULL, NULL, rdev);
+-	if (err)
+-		goto err_deregister_fdev;
+-
+ 	return 0;
+ 
+ err_deregister_fdev:
+@@ -2692,6 +2692,9 @@ err_deregister_fdev:
+ 	if (data->secure_fdevice)
+ 		misc_deregister(&data->secure_fdevice->miscdev);
+ 
++err_depopulate:
++	of_platform_depopulate(rdev);
++
+ err_free_data:
+ 	kfree(data);
+ 	return err;
+-- 
+2.56.1
+
+From 56ea466c71e2ad63358ee542895d39d190095911 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Mon, 23 Nov 2026 08:44:17 +0100
+Subject: [PATCH] arm64: dts: qcom: sm8250: Give the SLPI fastrpc context bank
+ four sessions
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ arch/arm64/boot/dts/qcom/sm8250.dtsi | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250.dtsi b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+index 69078d7d5..2539fe70e 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+@@ -3149,7 +3149,7 @@
+ 						compatible = "qcom,fastrpc-compute-cb";
+ 						reg = <3>;
+ 						iommus = <&apps_smmu 0x0543 0x0>;
+-						/* note: shared-cb = <4> in downstream */
++						qcom,nsessions = <4>;
+ 					};
+ 				};
+ 			};
+-- 
+2.56.1
+
+From 1139d9a11945554df99b295956ac8cbf6140542e Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Mon, 23 Nov 2026 23:21:08 +0100
+Subject: [PATCH] usb: gadget: f_ncm: Retry the TX flush while no request is
+ free
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/usb/gadget/function/f_ncm.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/gadget/function/f_ncm.c b/drivers/usb/gadget/function/f_ncm.c
+index 7f4324981..c60c4777a 100644
+--- a/drivers/usb/gadget/function/f_ncm.c
++++ b/drivers/usb/gadget/function/f_ncm.c
+@@ -1158,7 +1158,11 @@ static enum hrtimer_restart ncm_tx_timeout(struct hrtimer *data)
+ 		 *
+ 		 * This will call directly into u_ether's eth_start_xmit()
+ 		 */
+-		netdev->netdev_ops->ndo_start_xmit(NULL, netdev);
++		if (netdev->netdev_ops->ndo_start_xmit(NULL, netdev) ==
++		    NETDEV_TX_BUSY) {
++			hrtimer_forward_now(data, TX_TIMEOUT_NSECS);
++			return HRTIMER_RESTART;
++		}
+ 	}
+ 	return HRTIMER_NORESTART;
+ }
+-- 
+2.56.1
+
+From de809add6e4c5a5826a0b6117aed8e07a0a5cf68 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Sat, 3 Oct 2026 21:48:19 +0200
+Subject: [PATCH] power: supply: qcom_pm8150b_charger: Report the charger state
+ above the inhibit voltage
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/power/supply/qcom_pm8150b_charger.c | 5 -----
+ 1 file changed, 5 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
+index 329192ca7..cb82d1fbe 100644
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -412,11 +412,6 @@ static int smb5_get_prop_status(struct smb5_chip *chip, int *val)
+ 		return rc;
+ 	}
+ 
+-	if (stat[1] & VBATT_GTET_INHIBIT_BIT) {
+-		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+-		return 0;
+-	}
+-
+ 	stat[0] = stat[0] & BATTERY_CHARGER_STATUS_MASK;
+ 
+ 	switch (stat[0]) {
+-- 
+2.56.1
+
+From 56f35a033144ef912de1e059114220d7b6232525 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Mon, 14 Sep 2026 22:42:04 +0200
+Subject: [PATCH] power: supply: qcom_pm8150b_charger: Fix float voltage
+ scaling
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/power/supply/qcom_pm8150b_charger.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
+index cb82d1fbe..58c87264d 100644
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -258,6 +258,10 @@
+ 
+ /* pmi8150b registers represent current in increments of 1/40th of an amp */
+ #define CURRENT_SCALE_FACTOR		50000
++
++#define FLOAT_VOLTAGE_MIN_UV		3600000
++#define FLOAT_VOLTAGE_MAX_UV		4790000
++#define FLOAT_VOLTAGE_STEP_UV		10000
+ /* clang-format on */
+ 
+ enum charger_status {
+@@ -955,7 +959,14 @@ static int smb5_probe(struct platform_device *pdev)
+ 		return dev_err_probe(chip->dev, rc,
+ 				     "Failed to init status change work\n");
+ 
+-	rc = (chip->batt_info->voltage_max_design_uv - 3487500) / 7500 + 1;
++	if (chip->batt_info->voltage_max_design_uv < FLOAT_VOLTAGE_MIN_UV ||
++	    chip->batt_info->voltage_max_design_uv > FLOAT_VOLTAGE_MAX_UV)
++		return dev_err_probe(chip->dev, -EINVAL,
++				     "Invalid battery max voltage %d\n",
++				     chip->batt_info->voltage_max_design_uv);
++
++	rc = (chip->batt_info->voltage_max_design_uv - FLOAT_VOLTAGE_MIN_UV) /
++	     FLOAT_VOLTAGE_STEP_UV;
+ 	rc = regmap_update_bits(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG,
+ 				FLOAT_VOLTAGE_SETTING_MASK, rc);
+ 	if (rc < 0)
+-- 
+2.56.1
+
+From 4005b4bd738b5abf0a220de534293e452f2eb1c2 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Mon, 23 Nov 2026 08:44:17 +0100
+Subject: [PATCH] power: supply: qcom_pm8150b_charger: Print APSD not ready at
+ debug level
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/power/supply/qcom_pm8150b_charger.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
+index 58c87264d..031f6b4bb 100644
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -364,7 +364,7 @@ static int smb5_apsd_get_charger_type(struct smb5_chip *chip, int *val)
+ 		return rc;
+ 	}
+ 	if (!(apsd_stat & APSD_DTC_STATUS_DONE_BIT)) {
+-		dev_err(chip->dev, "Apsd not ready");
++		dev_dbg(chip->dev, "Apsd not ready");
+ 		*val = POWER_SUPPLY_USB_TYPE_DCP;
+ 		return 0;
+ 	}
+-- 
+2.56.1
+
+From 5e4bd9cf6af9ce76303fe730b5a3b99875020a28 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Tue, 24 Nov 2026 12:00:04 +0100
+Subject: [PATCH] power: supply: qcom_pm8150b_charger: Report USB online as 0
+ or 1
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/power/supply/qcom_pm8150b_charger.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
+index 031f6b4bb..c51025337 100644
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -338,7 +338,7 @@ static int smb5_get_prop_usb_online(struct smb5_chip *chip, int *val)
+ 		return rc;
+ 	}
+ 
+-	*val = (stat & USBIN_PLUGIN_RT_STS_BIT);
++	*val = !!(stat & USBIN_PLUGIN_RT_STS_BIT);
+ 	return 0;
+ }
+ 
+-- 
+2.56.1
+
+From 4fc041a1c8be0efb148e358742af25b61a1ac40b Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Tue, 15 Sep 2026 00:37:52 +0200
+Subject: [PATCH] ASoC: qcom: q6afe: Pass TDM data out, invert sync and data
+ delay to the DSP
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ sound/soc/qcom/qdsp6/q6afe-dai.c | 3 +++
+ sound/soc/qcom/qdsp6/q6afe.c     | 3 +++
+ sound/soc/qcom/qdsp6/q6afe.h     | 3 +++
+ 3 files changed, 9 insertions(+)
+
+diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
+index ddcae0c38..0d13ec41b 100644
+--- a/sound/soc/qcom/qdsp6/q6afe-dai.c
++++ b/sound/soc/qcom/qdsp6/q6afe-dai.c
+@@ -278,6 +278,9 @@ static int q6tdm_hw_params(struct snd_pcm_substream *substream,
+ 	tdm->data_align_type = dai_data->priv[dai->id].data_align;
+ 	tdm->sync_src = dai_data->priv[dai->id].sync_src;
+ 	tdm->sync_mode = dai_data->priv[dai->id].sync_mode;
++	tdm->data_out_enable = dai_data->priv[dai->id].data_out_enable;
++	tdm->invert_sync = dai_data->priv[dai->id].invert_sync;
++	tdm->data_delay = dai_data->priv[dai->id].data_delay;
+ 
+ 	return 0;
+ }
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 0b2b75ba0..59e6bb88c 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -1421,6 +1421,9 @@ void q6afe_tdm_port_prepare(struct q6afe_port *port,
+ 	pcfg->tdm_cfg.sync_mode = cfg->sync_mode;
+ 	pcfg->tdm_cfg.sync_src = cfg->sync_src;
+ 	pcfg->tdm_cfg.nslots_per_frame = cfg->nslots_per_frame;
++	pcfg->tdm_cfg.ctrl_data_out_enable = cfg->data_out_enable;
++	pcfg->tdm_cfg.ctrl_invert_sync_pulse = cfg->invert_sync;
++	pcfg->tdm_cfg.ctrl_sync_data_delay = cfg->data_delay;
+ 
+ 	pcfg->tdm_cfg.slot_width = cfg->slot_width;
+ 	pcfg->tdm_cfg.slot_mask = cfg->slot_mask;
+diff --git a/sound/soc/qcom/qdsp6/q6afe.h b/sound/soc/qcom/qdsp6/q6afe.h
+index 0b8c3ec13..bf9f72afa 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.h
++++ b/sound/soc/qcom/qdsp6/q6afe.h
+@@ -190,6 +190,9 @@ struct q6afe_tdm_cfg {
+ 	u16	sync_mode;
+ 	u16	sync_src;
+ 	u16	nslots_per_frame;
++	u16	data_out_enable;
++	u16	invert_sync;
++	u16	data_delay;
+ 	u16	slot_width;
+ 	u16	slot_mask;
+ 	u32	data_align_type;
+-- 
+2.56.1
+
+From 8903807b159d76803c8fc4c5da66ce89999780d3 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Tue, 15 Sep 2026 13:10:38 +0200
+Subject: [PATCH] ASoC: qcom: q6afe: Wake the LPASS vote waiter on a DSP error
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ sound/soc/qcom/qdsp6/q6afe.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 59e6bb88c..03bf41b3c 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -1051,6 +1051,11 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 				wake_up(&afe->wait);
+ 			}
+ 			break;
++		case AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
++			afe->result.opcode = AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
++			afe->result.status = res->status;
++			wake_up(&afe->wait);
++			break;
+ 		default:
+ 			dev_err(afe->dev, "Unknown cmd 0x%x\n",	res->opcode);
+ 			break;
+-- 
+2.56.1
+
+From f8b051950874faa9be2a8da1fc31bf5e753366b2 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Tue, 15 Sep 2026 13:11:13 +0200
+Subject: [PATCH] ASoC: qcom: q6afe: Store the LPASS hardware vote handle
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ sound/soc/qcom/qdsp6/q6afe.c | 34 +++++++++++++++++++++++++---------
+ 1 file changed, 25 insertions(+), 9 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 03bf41b3c..c0102637b 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -396,10 +396,10 @@ struct q6afe {
+ 	struct q6core_svc_api_info ainfo;
+ 	struct mutex lock;
+ 	struct aprv2_ibasic_rsp_result_t result;
+-	uint32_t vote_result;
+ 	wait_queue_head_t wait;
+ 	struct list_head port_list;
+ 	spinlock_t port_list_lock;
++	u32 vote_handle[Q6AFE_LPASS_CORE_HW_DCODEC_BLOCK + 1];
+ };
+ 
+ struct afe_port_cmd_device_start {
+@@ -683,6 +683,10 @@ struct afe_cmd_remote_lpass_core_hw_devote_request {
+ 	uint32_t client_handle;
+ } __packed;
+ 
++struct afe_cmd_rsp_remote_lpass_core_hw_vote_request {
++	u32 client_handle;
++} __packed;
++
+ 
+ 
+ struct afe_port_map {
+@@ -1024,7 +1028,6 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 	const struct aprv2_ibasic_rsp_result_t *res;
+ 	const struct apr_hdr *hdr = &data->hdr;
+ 	struct q6afe_port *port;
+-	uint32_t *vote_res;
+ 
+ 	if (!data->payload_size)
+ 		return 0;
+@@ -1056,19 +1059,27 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 			afe->result.status = res->status;
+ 			wake_up(&afe->wait);
+ 			break;
++		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
++			break;
+ 		default:
+ 			dev_err(afe->dev, "Unknown cmd 0x%x\n",	res->opcode);
+ 			break;
+ 		}
+ 	}
+ 		break;
+-	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+-		vote_res = data->payload;
++	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST: {
++		const struct afe_cmd_rsp_remote_lpass_core_hw_vote_request *rsp = data->payload;
++
++		if (data->payload_size < sizeof(*rsp))
++			break;
++
++		if (hdr->token < ARRAY_SIZE(afe->vote_handle))
++			afe->vote_handle[hdr->token] = rsp->client_handle;
+ 		afe->result.opcode = hdr->opcode;
+ 		afe->result.status = 0;
+-		afe->vote_result = *vote_res;
+ 		wake_up(&afe->wait);
+ 		break;
++	}
+ 	default:
+ 		break;
+ 	}
+@@ -1994,6 +2005,9 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+ 	int ret = 0;
+ 	int pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
+ 
++	if (hw_block_id >= ARRAY_SIZE(afe->vote_handle))
++		return -EINVAL;
++
+ 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
+ 	if (!p)
+ 		return -ENOMEM;
+@@ -2015,12 +2029,14 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+ 
+ 	ret = afe_apr_send_pkt(afe, pkt, NULL,
+ 			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
+-	if (ret)
++	if (ret) {
+ 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
+-	else
+-		*client_handle = afe->vote_result;
++		return ret;
++	}
+ 
+-	return ret;
++	*client_handle = afe->vote_handle[hw_block_id];
++
++	return 0;
+ }
+ EXPORT_SYMBOL(q6afe_vote_lpass_core_hw);
+ 
+-- 
+2.56.1
+
+From a3e3d202df99cdd4823cf29d91fcda10c1d9f828 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Tue, 15 Sep 2026 13:11:50 +0200
+Subject: [PATCH] ASoC: qcom: q6afe: Wait for the DSP to accept LPASS votes
+ before probing
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ sound/soc/qcom/qdsp6/q6afe.c | 61 ++++++++++++++++++++++++++++++------
+ 1 file changed, 51 insertions(+), 10 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index c0102637b..9ab5d096b 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -1961,10 +1961,9 @@ void q6afe_port_put(struct q6afe_port *port)
+ }
+ EXPORT_SYMBOL_GPL(q6afe_port_put);
+ 
+-int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+-			       uint32_t client_handle)
++static int __q6afe_unvote_lpass_core_hw(struct q6afe *afe, uint32_t hw_block_id,
++					uint32_t client_handle)
+ {
+-	struct q6afe *afe = dev_get_drvdata(dev->parent);
+ 	struct afe_cmd_remote_lpass_core_hw_devote_request *vote_cfg;
+ 	struct apr_pkt *pkt;
+ 	int ret = 0;
+@@ -1994,16 +1993,22 @@ int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+ 
+ 	return ret;
+ }
++
++int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
++			       uint32_t client_handle)
++{
++	return __q6afe_unvote_lpass_core_hw(dev_get_drvdata(dev->parent),
++					    hw_block_id, client_handle);
++}
+ EXPORT_SYMBOL(q6afe_unvote_lpass_core_hw);
+ 
+-int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+-			     const char *client_name, uint32_t *client_handle)
++static int __q6afe_vote_lpass_core_hw(struct q6afe *afe, uint32_t hw_block_id,
++				      const char *client_name, uint32_t *client_handle)
+ {
+-	struct q6afe *afe = dev_get_drvdata(dev->parent);
+ 	struct afe_cmd_remote_lpass_core_hw_vote_request *vote_cfg;
+ 	struct apr_pkt *pkt;
+-	int ret = 0;
+ 	int pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
++	int ret;
+ 
+ 	if (hw_block_id >= ARRAY_SIZE(afe->vote_handle))
+ 		return -EINVAL;
+@@ -2029,21 +2034,52 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+ 
+ 	ret = afe_apr_send_pkt(afe, pkt, NULL,
+ 			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
+-	if (ret) {
+-		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
++	if (ret)
+ 		return ret;
+-	}
+ 
+ 	*client_handle = afe->vote_handle[hw_block_id];
+ 
+ 	return 0;
+ }
++
++int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
++			     const char *client_name, uint32_t *client_handle)
++{
++	struct q6afe *afe = dev_get_drvdata(dev->parent);
++	int ret;
++
++	ret = __q6afe_vote_lpass_core_hw(afe, hw_block_id, client_name,
++					 client_handle);
++	if (ret)
++		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
++
++	return ret;
++}
+ EXPORT_SYMBOL(q6afe_vote_lpass_core_hw);
+ 
++static int q6afe_wait_for_lpass_hw_vote(struct q6afe *afe)
++{
++	unsigned long timeout = jiffies + msecs_to_jiffies(TIMEOUT_MS);
++	u32 handle;
++
++	do {
++		if (!__q6afe_vote_lpass_core_hw(afe, Q6AFE_LPASS_CORE_HW_MACRO_BLOCK,
++						"q6afe", &handle)) {
++			__q6afe_unvote_lpass_core_hw(afe, Q6AFE_LPASS_CORE_HW_MACRO_BLOCK,
++						     handle);
++			return 0;
++		}
++		msleep(20);
++	} while (time_before(jiffies, timeout));
++
++	return -ETIMEDOUT;
++}
++
+ static int q6afe_probe(struct apr_device *adev)
+ {
+ 	struct q6afe *afe;
+ 	struct device *dev = &adev->dev;
++	int ret;
+ 
+ 	afe = devm_kzalloc_obj(dev, *afe);
+ 	if (!afe)
+@@ -2059,6 +2095,11 @@ static int q6afe_probe(struct apr_device *adev)
+ 
+ 	dev_set_drvdata(dev, afe);
+ 
++	ret = q6afe_wait_for_lpass_hw_vote(afe);
++	if (ret)
++		return dev_err_probe(dev, -EPROBE_DEFER,
++				     "LPASS hardware vote not accepted\n");
++
+ 	return devm_of_platform_populate(dev);
+ }
+ 
+-- 
+2.56.1
+
+From 23d941c9353f22cb16c49efbca35906f6563b8eb Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Mon, 23 Nov 2026 18:30:35 +0100
+Subject: [PATCH] ASoC: qcom: q6afe: Do not log expected vote rejections while
+ waiting for the DSP
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ sound/soc/qcom/qdsp6/q6afe.c | 25 +++++++++++++++++++------
+ 1 file changed, 19 insertions(+), 6 deletions(-)
+
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 9ab5d096b..9f32f6dd0 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -400,6 +400,7 @@ struct q6afe {
+ 	struct list_head port_list;
+ 	spinlock_t port_list_lock;
+ 	u32 vote_handle[Q6AFE_LPASS_CORE_HW_DCODEC_BLOCK + 1];
++	bool wait_vote;
+ };
+ 
+ struct afe_port_cmd_device_start {
+@@ -1035,10 +1036,13 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 	switch (hdr->opcode) {
+ 	case APR_BASIC_RSP_RESULT: {
+ 		res = data->payload;
+-		if (res->status) {
++		if (res->status && afe->wait_vote &&
++		    res->opcode == AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST)
++			dev_dbg(afe->dev, "cmd = 0x%x returned error = 0x%x\n",
++				res->opcode, res->status);
++		else if (res->status)
+ 			dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n",
+ 				res->opcode, res->status);
+-		}
+ 		switch (res->opcode) {
+ 		case AFE_PORT_CMD_SET_PARAM_V2:
+ 		case AFE_PORT_CMD_DEVICE_STOP:
+@@ -1134,8 +1138,9 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
+ 	if (!ret) {
+ 		ret = -ETIMEDOUT;
+ 	} else if (result->status > 0) {
+-		dev_err(afe->dev, "DSP returned error[%x]\n",
+-			result->status);
++		if (!afe->wait_vote)
++			dev_err(afe->dev, "DSP returned error[%x]\n",
++				result->status);
+ 		ret = -EINVAL;
+ 	} else {
+ 		ret = 0;
+@@ -2060,19 +2065,27 @@ EXPORT_SYMBOL(q6afe_vote_lpass_core_hw);
+ static int q6afe_wait_for_lpass_hw_vote(struct q6afe *afe)
+ {
+ 	unsigned long timeout = jiffies + msecs_to_jiffies(TIMEOUT_MS);
++	unsigned int tries = 0;
+ 	u32 handle;
++	int ret = -ETIMEDOUT;
+ 
++	afe->wait_vote = true;
+ 	do {
++		tries++;
+ 		if (!__q6afe_vote_lpass_core_hw(afe, Q6AFE_LPASS_CORE_HW_MACRO_BLOCK,
+ 						"q6afe", &handle)) {
+ 			__q6afe_unvote_lpass_core_hw(afe, Q6AFE_LPASS_CORE_HW_MACRO_BLOCK,
+ 						     handle);
+-			return 0;
++			ret = 0;
++			break;
+ 		}
+ 		msleep(20);
+ 	} while (time_before(jiffies, timeout));
++	afe->wait_vote = false;
+ 
+-	return -ETIMEDOUT;
++	if (!ret)
++		dev_dbg(afe->dev, "LPASS hardware vote accepted after %u tries\n", tries);
++	return ret;
+ }
+ 
+ static int q6afe_probe(struct apr_device *adev)
+-- 
+2.56.1
+
+From 1b92cf8fefd2cf042c13b76bce680b4aab54d466 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Mon, 14 Sep 2026 18:58:20 +0200
+Subject: [PATCH] i2c: qcom-cci: Retry transfer once after queue timeout
+ recovery
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/i2c/busses/i2c-qcom-cci.c | 20 ++++++++++++--------
+ 1 file changed, 12 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/i2c/busses/i2c-qcom-cci.c b/drivers/i2c/busses/i2c-qcom-cci.c
+index 476526b09..66d02fb85 100644
+--- a/drivers/i2c/busses/i2c-qcom-cci.c
++++ b/drivers/i2c/busses/i2c-qcom-cci.c
+@@ -529,14 +529,18 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
+ 		goto err;
+ 
+ 	for (i = 0; i < num; i++) {
+-		if (msgs[i].flags & I2C_M_RD)
+-			ret = cci_i2c_read(cci, cci_master->master,
+-					   msgs[i].addr, msgs[i].buf,
+-					   msgs[i].len);
+-		else
+-			ret = cci_i2c_write(cci, cci_master->master,
+-					    msgs[i].addr, msgs[i].buf,
+-					    msgs[i].len);
++		int retry = 1;
++
++		do {
++			if (msgs[i].flags & I2C_M_RD)
++				ret = cci_i2c_read(cci, cci_master->master,
++						   msgs[i].addr, msgs[i].buf,
++						   msgs[i].len);
++			else
++				ret = cci_i2c_write(cci, cci_master->master,
++						    msgs[i].addr, msgs[i].buf,
++						    msgs[i].len);
++		} while (ret == -ETIMEDOUT && retry--);
+ 
+ 		if (ret < 0)
+ 			break;
+-- 
+2.56.1
+
+From 43e3b4f608dd2b4607d586459c56250cbe086ba7 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Mon, 14 Sep 2026 18:58:20 +0200
+Subject: [PATCH] media: qcom: camss: Stop started subdevs when stream start
+ fails
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/media/platform/qcom/camss/camss-video.c | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-video.c b/drivers/media/platform/qcom/camss/camss-video.c
+index 0852eb6f1..24b23808e 100644
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -253,7 +253,7 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct camss_video *video = vb2_get_drv_priv(q);
+ 	struct video_device *vdev = &video->vdev;
+-	struct media_entity *entity;
++	struct media_entity *entity, *failed;
+ 	struct media_pad *pad;
+ 	struct v4l2_subdev *subdev;
+ 	int ret;
+@@ -283,11 +283,24 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
+ 
+ 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
+ 		if (ret < 0 && ret != -ENOIOCTLCMD)
+-			goto error;
++			goto error_stop_subdevs;
+ 	}
+ 
+ 	return 0;
+ 
++error_stop_subdevs:
++	failed = entity;
++	entity = &vdev->entity;
++	while (1) {
++		pad = media_pad_remote_pad_first(&entity->pads[0]);
++		if (!pad || pad->entity == failed)
++			break;
++
++		entity = pad->entity;
++		v4l2_subdev_call(media_entity_to_v4l2_subdev(entity), video,
++				 s_stream, 0);
++	}
++
+ error:
+ 	video_device_pipeline_stop(vdev);
+ 
+-- 
+2.56.1
+
+From adb86805da4c1f673accf4234605a734ee3be800 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Mon, 14 Sep 2026 19:13:10 +0200
+Subject: [PATCH] media: v4l2-async: Link lens runtime PM to its sensor
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/media/v4l2-core/v4l2-async.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/v4l2-core/v4l2-async.c b/drivers/media/v4l2-core/v4l2-async.c
+index 460bf3dbb..d61f2d487 100644
+--- a/drivers/media/v4l2-core/v4l2-async.c
++++ b/drivers/media/v4l2-core/v4l2-async.c
+@@ -331,8 +331,16 @@ static int v4l2_async_create_ancillary_links(struct v4l2_async_notifier *n,
+ 	}
+ 
+ 	link = media_create_ancillary_link(&n->sd->entity, &sd->entity);
++	if (IS_ERR(link))
++		return PTR_ERR(link);
+ 
+-	return IS_ERR(link) ? PTR_ERR(link) : 0;
++	if (sd->entity.function == MEDIA_ENT_F_LENS &&
++	    !device_link_add(sd->dev, n->sd->dev,
++			     DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME))
++		dev_warn(sd->dev, "failed to link power to %s\n",
++			 dev_name(n->sd->dev));
++
++	return 0;
+ #else
+ 	return 0;
+ #endif
+@@ -473,6 +481,11 @@ static void v4l2_async_unbind_subdev_one(struct v4l2_async_notifier *notifier,
+ {
+ 	list_move_tail(&asc->asc_entry, &notifier->waiting_list);
+ 	if (list_is_singular(&asc->asc_subdev_entry)) {
++#if IS_ENABLED(CONFIG_MEDIA_CONTROLLER)
++		if (notifier->sd &&
++		    asc->sd->entity.function == MEDIA_ENT_F_LENS)
++			device_link_remove(asc->sd->dev, notifier->sd->dev);
++#endif
+ 		v4l2_async_nf_call_unbind(notifier, asc->sd, asc);
+ 		v4l2_device_unregister_subdev(asc->sd);
+ 		asc->sd = NULL;
+-- 
+2.56.1
+
+From cd109b5b508ec403edf60d718c8aa2b603dd14a3 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Sat, 3 Oct 2026 22:44:31 +0200
+Subject: [PATCH] drm/msm/dsi: Do not set the link clock rates on every command
+ transfer
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/gpu/drm/msm/dsi/dsi_host.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index 78f0fd259..419e9e6a1 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -2181,7 +2181,6 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
+ 	 * mdp clock need to be enabled to receive dsi interrupt
+ 	 */
+ 	pm_runtime_get_sync(&msm_host->pdev->dev);
+-	cfg_hnd->ops->link_clk_set_rate(msm_host);
+ 	cfg_hnd->ops->link_clk_enable(msm_host);
+ 
+ 	/* TODO: vote for bus bandwidth */
+-- 
+2.56.1
+
+From 10685cd003a9e65894a9751ee91923661bbb29a7 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Sat, 3 Oct 2026 22:52:43 +0200
+Subject: [PATCH] drm/msm/dpu: Map plane destinations to the adjusted mode size
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c | 29 +++++++++++++++++++----
+ 1 file changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index 1a471cdf7..3e983c3f0 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -812,6 +812,22 @@ static int dpu_plane_atomic_check_pipe(struct dpu_plane *pdpu,
+ #define MAX_UPSCALE_RATIO	20
+ #define MAX_DOWNSCALE_RATIO	4
+ 
++static void dpu_plane_map_dst_to_output(struct drm_plane_state *new_plane_state,
++					const struct drm_crtc_state *crtc_state)
++{
++	const struct drm_display_mode *mode = &crtc_state->mode;
++	const struct drm_display_mode *adj = &crtc_state->adjusted_mode;
++	struct drm_rect *dst = &new_plane_state->dst;
++
++	if (mode->hdisplay == adj->hdisplay && mode->vdisplay == adj->vdisplay)
++		return;
++
++	dst->x1 = mult_frac(dst->x1, adj->hdisplay, mode->hdisplay);
++	dst->x2 = mult_frac(dst->x2, adj->hdisplay, mode->hdisplay);
++	dst->y1 = mult_frac(dst->y1, adj->vdisplay, mode->vdisplay);
++	dst->y2 = mult_frac(dst->y2, adj->vdisplay, mode->vdisplay);
++}
++
+ static int dpu_plane_atomic_check_nosspp(struct drm_plane *plane,
+ 					 struct drm_plane_state *new_plane_state,
+ 					 const struct drm_crtc_state *crtc_state)
+@@ -835,6 +851,8 @@ static int dpu_plane_atomic_check_nosspp(struct drm_plane *plane,
+ 	if (!new_plane_state->visible)
+ 		return 0;
+ 
++	dpu_plane_map_dst_to_output(new_plane_state, crtc_state);
++
+ 	pstate->stage = DPU_STAGE_0 + pstate->base.normalized_zpos;
+ 	if (pstate->stage >= pdpu->catalog->caps->max_mixer_blendstages) {
+ 		DPU_ERROR("> %d plane stages assigned\n",
+@@ -1281,8 +1299,10 @@ static int dpu_plane_virtual_assign_resources(struct drm_crtc *crtc,
+ 
+ 	fmt = msm_framebuffer_format(plane_state->fb);
+ 	reqs.yuv = MSM_FORMAT_IS_YUV(fmt);
+-	reqs.scale = (plane_state->src_w >> 16 != plane_state->crtc_w) ||
+-		(plane_state->src_h >> 16 != plane_state->crtc_h);
++	reqs.scale = (drm_rect_width(&plane_state->src) >> 16 !=
++		      drm_rect_width(&plane_state->dst)) ||
++		(drm_rect_height(&plane_state->src) >> 16 !=
++		 drm_rect_height(&plane_state->dst));
+ 
+ 	reqs.rot90 = drm_rotation_90_or_270(plane_state->rotation);
+ 
+@@ -1577,10 +1597,11 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
+ 		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
+ 			continue;
+ 		pstate->plane_fetch_bw += _dpu_plane_calc_bw(pdpu->catalog, fmt,
+-							     &crtc->mode, &pstate->pipe_cfg[i]);
++							     &crtc->state->adjusted_mode,
++							     &pstate->pipe_cfg[i]);
+ 
+ 		pstate->plane_clk = max(pstate->plane_clk,
+-					_dpu_plane_calc_clk(&crtc->mode,
++					_dpu_plane_calc_clk(&crtc->state->adjusted_mode,
+ 							    &pstate->pipe_cfg[i]));
+ 	}
+ }
+-- 
+2.56.1
+
+From 4e39db488799a378c6eed369d01dbe5d4393949d Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Tue, 24 Nov 2026 14:28:58 +0100
+Subject: [PATCH] media: iris: Use the picture size for the gen1 encoder frame
+ size
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ .../qcom/iris/iris_hfi_gen1_command.c         | 21 ++++++++++++-------
+ 1 file changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+index 47e9147a9..16b0b0eb1 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1_command.c
+@@ -794,20 +794,27 @@ static int iris_hfi_gen1_set_resolution(struct iris_inst *inst, u32 plane)
+ 
+ 	if (!iris_drc_pending(inst) && !(inst->sub_state & IRIS_INST_SUB_FIRST_IPSC)) {
+ 		fs.buffer_type = HFI_BUFFER_INPUT;
+-		fs.width = inst->fmt_src->fmt.pix_mp.width;
+-		fs.height = inst->fmt_src->fmt.pix_mp.height;
++		if (inst->domain == ENCODER) {
++			fs.width = inst->enc_raw_width;
++			fs.height = inst->enc_raw_height;
++		} else {
++			fs.width = inst->fmt_src->fmt.pix_mp.width;
++			fs.height = inst->fmt_src->fmt.pix_mp.height;
++		}
+ 
+ 		ret = hfi_gen1_set_property(inst, ptype, &fs, sizeof(fs));
+ 		if (ret)
+ 			return ret;
+ 	}
+-	if (inst->domain == DECODER)
++	if (inst->domain == DECODER) {
+ 		fs.buffer_type = HFI_BUFFER_OUTPUT2;
+-	else
++		fs.width = inst->fmt_dst->fmt.pix_mp.width;
++		fs.height = inst->fmt_dst->fmt.pix_mp.height;
++	} else {
+ 		fs.buffer_type = HFI_BUFFER_OUTPUT;
+-
+-	fs.width = inst->fmt_dst->fmt.pix_mp.width;
+-	fs.height = inst->fmt_dst->fmt.pix_mp.height;
++		fs.width = inst->enc_scale_width;
++		fs.height = inst->enc_scale_height;
++	}
+ 
+ 	return hfi_gen1_set_property(inst, ptype, &fs, sizeof(fs));
+ }
+-- 
+2.56.1
+
+From 440526e51fa56caf4e34a695aa70697d7cd5a103 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Tue, 24 Nov 2026 14:29:07 +0100
+Subject: [PATCH] media: iris: Convert encoder profile and level to HFI values
+ on gen1
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/media/platform/qcom/iris/iris_ctrls.c | 75 ++++++++++++++++++-
+ .../qcom/iris/iris_hfi_gen1_defines.h         | 43 +++++++++++
+ 2 files changed, 114 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_ctrls.c b/drivers/media/platform/qcom/iris/iris_ctrls.c
+index 4f2633bbb..037630857 100644
+--- a/drivers/media/platform/qcom/iris/iris_ctrls.c
++++ b/drivers/media/platform/qcom/iris/iris_ctrls.c
+@@ -606,6 +606,62 @@ int iris_set_level(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id
+ 					     &hfi_value, sizeof(u32));
+ }
+ 
++static const u32 iris_hfi_gen1_h264_profiles[] = {
++	[V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE] = HFI_H264_PROFILE_BASELINE,
++	[V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE] = HFI_H264_PROFILE_CONSTRAINED_BASE,
++	[V4L2_MPEG_VIDEO_H264_PROFILE_MAIN] = HFI_H264_PROFILE_MAIN,
++	[V4L2_MPEG_VIDEO_H264_PROFILE_HIGH] = HFI_H264_PROFILE_HIGH,
++	[V4L2_MPEG_VIDEO_H264_PROFILE_STEREO_HIGH] = HFI_H264_PROFILE_STEREO_HIGH,
++	[V4L2_MPEG_VIDEO_H264_PROFILE_MULTIVIEW_HIGH] = HFI_H264_PROFILE_MULTIVIEW_HIGH,
++	[V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH] = HFI_H264_PROFILE_CONSTRAINED_HIGH,
++};
++
++static const u32 iris_hfi_gen1_h264_levels[] = {
++	[V4L2_MPEG_VIDEO_H264_LEVEL_1_0] = HFI_H264_LEVEL_1,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_1B] = HFI_H264_LEVEL_1b,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_1_1] = HFI_H264_LEVEL_11,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_1_2] = HFI_H264_LEVEL_12,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_1_3] = HFI_H264_LEVEL_13,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_2_0] = HFI_H264_LEVEL_2,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_2_1] = HFI_H264_LEVEL_21,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_2_2] = HFI_H264_LEVEL_22,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_3_0] = HFI_H264_LEVEL_3,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_3_1] = HFI_H264_LEVEL_31,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_3_2] = HFI_H264_LEVEL_32,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_4_0] = HFI_H264_LEVEL_4,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_4_1] = HFI_H264_LEVEL_41,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_4_2] = HFI_H264_LEVEL_42,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_5_0] = HFI_H264_LEVEL_5,
++	[V4L2_MPEG_VIDEO_H264_LEVEL_5_1] = HFI_H264_LEVEL_51,
++};
++
++static const u32 iris_hfi_gen1_hevc_profiles[] = {
++	[V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN] = HFI_HEVC_PROFILE_MAIN,
++	[V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE] = HFI_HEVC_PROFILE_MAIN_STILL_PIC,
++	[V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10] = HFI_HEVC_PROFILE_MAIN10,
++};
++
++static const u32 iris_hfi_gen1_hevc_levels[] = {
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_1] = HFI_HEVC_LEVEL_1,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_2] = HFI_HEVC_LEVEL_2,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1] = HFI_HEVC_LEVEL_21,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_3] = HFI_HEVC_LEVEL_3,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1] = HFI_HEVC_LEVEL_31,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_4] = HFI_HEVC_LEVEL_4,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1] = HFI_HEVC_LEVEL_41,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_5] = HFI_HEVC_LEVEL_5,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1] = HFI_HEVC_LEVEL_51,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2] = HFI_HEVC_LEVEL_52,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_6] = HFI_HEVC_LEVEL_6,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1] = HFI_HEVC_LEVEL_61,
++	[V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2] = HFI_HEVC_LEVEL_62,
++};
++
++static u32 iris_hfi_gen1_lookup(const u32 *table, size_t size, u32 v4l2_id)
++{
++	return v4l2_id < size ? table[v4l2_id] : 0;
++}
++
+ int iris_set_profile_level_gen1(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
+ {
+ 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
+@@ -613,13 +669,24 @@ int iris_set_profile_level_gen1(struct iris_inst *inst, enum platform_inst_fw_ca
+ 	struct hfi_profile_level pl;
+ 
+ 	if (inst->codec == V4L2_PIX_FMT_H264) {
+-		pl.profile = inst->fw_caps[PROFILE_H264].value;
+-		pl.level = inst->fw_caps[LEVEL_H264].value;
++		pl.profile = iris_hfi_gen1_lookup(iris_hfi_gen1_h264_profiles,
++						  ARRAY_SIZE(iris_hfi_gen1_h264_profiles),
++						  inst->fw_caps[PROFILE_H264].value);
++		pl.level = iris_hfi_gen1_lookup(iris_hfi_gen1_h264_levels,
++						ARRAY_SIZE(iris_hfi_gen1_h264_levels),
++						inst->fw_caps[LEVEL_H264].value);
+ 	} else {
+-		pl.profile = inst->fw_caps[PROFILE_HEVC].value;
+-		pl.level = inst->fw_caps[LEVEL_HEVC].value;
++		pl.profile = iris_hfi_gen1_lookup(iris_hfi_gen1_hevc_profiles,
++						  ARRAY_SIZE(iris_hfi_gen1_hevc_profiles),
++						  inst->fw_caps[PROFILE_HEVC].value);
++		pl.level = iris_hfi_gen1_lookup(iris_hfi_gen1_hevc_levels,
++						ARRAY_SIZE(iris_hfi_gen1_hevc_levels),
++						inst->fw_caps[LEVEL_HEVC].value);
+ 	}
+ 
++	if (!pl.profile || !pl.level)
++		return -EINVAL;
++
+ 	return hfi_ops->session_set_property(inst, hfi_id,
+ 					     HFI_HOST_FLAGS_NONE,
+ 					     iris_get_port_info(inst, cap_id),
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1_defines.h b/drivers/media/platform/qcom/iris/iris_hfi_gen1_defines.h
+index 6981e6e84..b487282e3 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1_defines.h
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1_defines.h
+@@ -127,6 +127,49 @@
+ #define HFI_UNUSED_PICT					0x10000000
+ #define HFI_BUFFERFLAG_DATACORRUPT                     0x00000008
+ #define HFI_BUFFERFLAG_DROP_FRAME                      0x20000000
++#define HFI_H264_PROFILE_BASELINE		0x00000001
++#define HFI_H264_PROFILE_MAIN			0x00000002
++#define HFI_H264_PROFILE_HIGH			0x00000004
++#define HFI_H264_PROFILE_STEREO_HIGH		0x00000008
++#define HFI_H264_PROFILE_MULTIVIEW_HIGH		0x00000010
++#define HFI_H264_PROFILE_CONSTRAINED_BASE	0x00000020
++#define HFI_H264_PROFILE_CONSTRAINED_HIGH	0x00000040
++
++#define HFI_H264_LEVEL_1			0x00000001
++#define HFI_H264_LEVEL_1b			0x00000002
++#define HFI_H264_LEVEL_11			0x00000004
++#define HFI_H264_LEVEL_12			0x00000008
++#define HFI_H264_LEVEL_13			0x00000010
++#define HFI_H264_LEVEL_2			0x00000020
++#define HFI_H264_LEVEL_21			0x00000040
++#define HFI_H264_LEVEL_22			0x00000080
++#define HFI_H264_LEVEL_3			0x00000100
++#define HFI_H264_LEVEL_31			0x00000200
++#define HFI_H264_LEVEL_32			0x00000400
++#define HFI_H264_LEVEL_4			0x00000800
++#define HFI_H264_LEVEL_41			0x00001000
++#define HFI_H264_LEVEL_42			0x00002000
++#define HFI_H264_LEVEL_5			0x00004000
++#define HFI_H264_LEVEL_51			0x00008000
++
++#define HFI_HEVC_PROFILE_MAIN			0x00000001
++#define HFI_HEVC_PROFILE_MAIN10			0x00000002
++#define HFI_HEVC_PROFILE_MAIN_STILL_PIC		0x00000004
++
++#define HFI_HEVC_LEVEL_1			0x00000001
++#define HFI_HEVC_LEVEL_2			0x00000002
++#define HFI_HEVC_LEVEL_21			0x00000004
++#define HFI_HEVC_LEVEL_3			0x00000008
++#define HFI_HEVC_LEVEL_31			0x00000010
++#define HFI_HEVC_LEVEL_4			0x00000020
++#define HFI_HEVC_LEVEL_41			0x00000040
++#define HFI_HEVC_LEVEL_5			0x00000080
++#define HFI_HEVC_LEVEL_51			0x00000100
++#define HFI_HEVC_LEVEL_52			0x00000200
++#define HFI_HEVC_LEVEL_6			0x00000400
++#define HFI_HEVC_LEVEL_61			0x00000800
++#define HFI_HEVC_LEVEL_62			0x00001000
++
+ #define HFI_RATE_CONTROL_OFF			0x1000001
+ #define HFI_RATE_CONTROL_VBR_VFR		0x1000002
+ #define HFI_RATE_CONTROL_VBR_CFR		0x1000003
+-- 
+2.56.1
+
+From d1ed4f8b4962598215d567a37cbafb6d30bb57e5 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Tue, 24 Nov 2026 14:29:55 +0100
+Subject: [PATCH] media: iris: Default the SM8250 encoder level to the highest
+ level
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/media/platform/qcom/iris/iris_hfi_gen1.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen1.c b/drivers/media/platform/qcom/iris/iris_hfi_gen1.c
+index 1f87cef98..e2f1cc709 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen1.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen1.c
+@@ -89,7 +89,7 @@ static const struct platform_inst_fw_cap inst_fw_cap_sm8250_enc[] = {
+ 				BIT(V4L2_MPEG_VIDEO_H264_LEVEL_4_2) |
+ 				BIT(V4L2_MPEG_VIDEO_H264_LEVEL_5_0) |
+ 				BIT(V4L2_MPEG_VIDEO_H264_LEVEL_5_1),
+-		.value = V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
++		.value = V4L2_MPEG_VIDEO_H264_LEVEL_5_1,
+ 		.hfi_id = HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT,
+ 		.flags = CAP_FLAG_OUTPUT_PORT | CAP_FLAG_MENU,
+ 		.set = iris_set_profile_level_gen1,
+@@ -111,7 +111,7 @@ static const struct platform_inst_fw_cap inst_fw_cap_sm8250_enc[] = {
+ 				BIT(V4L2_MPEG_VIDEO_HEVC_LEVEL_6) |
+ 				BIT(V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1) |
+ 				BIT(V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2),
+-		.value = V4L2_MPEG_VIDEO_HEVC_LEVEL_1,
++		.value = V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2,
+ 		.hfi_id = HFI_PROPERTY_PARAM_PROFILE_LEVEL_CURRENT,
+ 		.flags = CAP_FLAG_OUTPUT_PORT | CAP_FLAG_MENU,
+ 		.set = iris_set_profile_level_gen1,
+-- 
+2.56.1
+
+From 3d7c52362d782124b48d2bdb0f6db0c62f9d27a4 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Wed, 25 Nov 2026 00:02:08 +0100
+Subject: [PATCH] Input: nt36xxx - Stop the panel follower callbacks at
+ shutdown
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/input/touchscreen/nt36523/nt36xxx.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index f9a675820..da0ab0889 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -45,6 +45,7 @@ uint8_t esd_retry = 0;
+ 
+ struct nvt_ts_data *ts;
+ static struct drm_panel_follower_funcs nt36xxx_panel_follower_funcs;
++static bool nvt_shutting_down;
+ 
+ #if BOOT_UPDATE_FIRMWARE
+ static struct workqueue_struct *nvt_fwu_wq;
+@@ -1650,9 +1651,12 @@ static void nvt_ts_shutdown(struct spi_device *client)
+ {
+ 	NVT_LOG("Shutdown driver...\n");
+ 
++	nvt_shutting_down = true;
++
+ 	nvt_irq_enable(false);
+ 
+ 	destroy_workqueue(ts->event_wq);
++	ts->event_wq = NULL;
+ 
+ #if NVT_TOUCH_ESD_PROTECT
+ 	if (nvt_esd_check_wq) {
+@@ -1866,6 +1870,9 @@ static int panel_prepared(struct drm_panel_follower *follower)
+ {
+ 	struct nvt_ts_data *ts = container_of(follower, struct nvt_ts_data, panel_follower);
+ 
++	if (nvt_shutting_down)
++		return 0;
++
+ 	ts->panel_on = true;
+ 
+ 	NVT_LOG("panel prepared\n");
+@@ -1898,6 +1905,9 @@ static int panel_unpreparing(struct drm_panel_follower *follower)
+ {
+ 	struct nvt_ts_data *ts = container_of(follower, struct nvt_ts_data, panel_follower);
+ 
++	if (nvt_shutting_down)
++		return 0;
++
+ 	ts->panel_on = false;
+ 
+ 	NVT_LOG("panel unpreparing\n");
+-- 
+2.56.1
+
+From 8586d551c54053df92bb74125bc53b1f1b0b1d18 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Wed, 25 Nov 2026 00:33:30 +0100
+Subject: [PATCH] power: supply: nu1665: Print the pen battery fallback at
+ debug level
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ drivers/power/supply/nu1665.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/power/supply/nu1665.c b/drivers/power/supply/nu1665.c
+index c25152ec8..d07a19810 100644
+--- a/drivers/power/supply/nu1665.c
++++ b/drivers/power/supply/nu1665.c
+@@ -2302,13 +2302,13 @@ static int nu1665_get_prop(struct power_supply *psy,
+ 				val->intval = chip->reverse_pen_soc;
+ 			} else {
+ 				val->intval = last_valid_pen_soc;
+-				dev_err(chip->dev, "print last valid pen soc: %d\n",
++				dev_dbg(chip->dev, "print last valid pen soc: %d\n",
+ 					    val->intval);
+ 			}
+ 		} else {
+ 			val->intval = last_valid_pen_soc;
+ 			if (val->intval)
+-				dev_err(chip->dev, "report last valid pen soc: %d\n",
++				dev_dbg(chip->dev, "report last valid pen soc: %d\n",
+ 					    val->intval);
+ 		}
+ 		break;
+-- 
+2.56.1
+
+From f70b9f6836d30c70f7559331844c43ab4cdd83b0 Mon Sep 17 00:00:00 2001
+From: Armandas Kvietkus <armandas.kvietkus@proton.me>
+Date: Wed, 25 Nov 2026 00:33:31 +0100
+Subject: [PATCH] arm64: dts: qcom: sm8250-xiaomi-pipa: Use the ramoops layout
+ without ECC
+
+Signed-off-by: Armandas Kvietkus <armandas.kvietkus@proton.me>
+---
+ arch/arm64/boot/dts/qcom/sm8250-xiaomi-pipa.dts | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-pipa.dts b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-pipa.dts
+index 380566283..0cef1df93 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-pipa.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-pipa.dts
+@@ -300,9 +300,9 @@
+ 		ramoops@b0000000 {
+ 			compatible = "ramoops";
+ 			reg = <0x0 0xb0000000 0x0 0x400000>;
+-			record-size = <0x1000>;
+-			console-size = <0x200000>;
+-			ecc-size = <16>;
++			record-size = <0x100000>;
++			console-size = <0x100000>;
++			pmsg-size = <0x100000>;
+ 			no-map;
+ 		};
+ 	};
+-- 
+2.56.1
+

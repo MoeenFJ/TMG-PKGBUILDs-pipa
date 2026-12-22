@@ -1,0 +1,19 @@
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-pipa.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-pipa.dts
+@@ -646,6 +646,7 @@
+ 
+ 		clocks = <&camcc CAM_CC_MCLK0_CLK>;
+ 		clock-frequency = <19200000>;
++		power-domains = <&camcc TITAN_TOP_GDSC>;
+ 
+ 		reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
+ 		pinctrl-0 = <&mclk0_active>;
+@@ -691,7 +692,7 @@
+ 		pinctrl-names = "default";
+ 
+ 		orientation = <0>;
+-		rotation = <270>;
++		rotation = <180>;
+ 
+ 		port {
+ 			camera_hi846_ep: endpoint {

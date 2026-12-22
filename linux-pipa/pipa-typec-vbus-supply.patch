@@ -1,0 +1,11 @@
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-pipa.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-pipa.dts
+@@ -1258,6 +1258,8 @@
+ 		try-power-role = "sink";
+ 		self-powered;
+ 
++		vbus-supply = <&pm8150b_vbus>;
++
+ 		op-sink-microwatt = <15000000>;
+ 
+ 		source-pdos = <PDO_FIXED(5000, 3000,
